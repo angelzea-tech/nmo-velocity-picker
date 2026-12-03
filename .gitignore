@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Generated synthetic data (recreate with: python make_gathers.py)
+synthetic_cdp.sgy
+truth.npz
+
+# Output of the app and tests
+*.picks.json
+*.picks.txt
+*.velfield.txt
+*.nmo.sgy
+*.nmo_cdp*.sgy
+*.stack.sgy
+exp.*
+exp_*
+expc.*
+meth.*
+smax.*
+test.*
+
+# Your own data: do not commit unless you own it and mean to publish it
+cmpb.npy
+cmpb.sgy
+*.npy
+
+# Screenshots written by the tests (the README images in docs/ are kept)
+*.png
+!docs/*.png

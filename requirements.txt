@@ -1,0 +1,6 @@
+numpy
+scipy
+numba
+segyio
+pyqtgraph
+PySide6
