@@ -1,3 +1,19 @@
+# Copyright 2026 Angel Zea
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
 """Interactive NMO velocity picker for CDP gathers (SEG-Y).
 
 Mouse (on the semblance panel)
@@ -8,7 +24,7 @@ Mouse (on the semblance panel)
 
 Keys
     Left/Right or PgUp/PgDn  previous / next CDP
-    A  auto-pick     C  copy picks from previous picked CDP
+    A  auto-pick     C  copy picks from the NEAREST CDP that has picks
     Del  clear picks Ctrl+S  save     Ctrl+O  open SEG-Y
 """
 import sys
@@ -31,6 +47,42 @@ JET = pg.ColorMap(
 GRAY = pg.ColorMap([0.0, 1.0], [(255, 255, 255), (0, 0, 0)])   # +amp = black
 GRAB_THRESH = 0.035        # normalized distance for grabbing/deleting a pick
 MIN_PICK_DT = 0.02         # s, minimum time spacing between picks
+
+
+def make_rgb_triangle_pixmap(f_r, f_g, f_b, size=106):
+    """Render a ternary RGB legend triangle (top=B, bottom-left=R, bottom-right=G)."""
+    img = QtGui.QImage(size, size, QtGui.QImage.Format.Format_ARGB32)
+    img.fill(QtCore.Qt.GlobalColor.transparent)
+    xB, yB = size * 0.50, size * 0.16
+    xR, yR = size * 0.16, size * 0.80
+    xG, yG = size * 0.84, size * 0.80
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float64)
+    denom = (yG - yB) * (xR - xB) + (xB - xG) * (yR - yB)
+    lR = ((yG - yB) * (xx - xB) + (xB - xG) * (yy - yB)) / denom
+    lG = ((yB - yR) * (xx - xB) + (xR - xB) * (yy - yB)) / denom
+    lB = 1.0 - lR - lG
+    inside = (lR >= 0.0) & (lG >= 0.0) & (lB >= 0.0)
+    mx = np.maximum(np.maximum(lR, lG), lB)
+    mx = np.where(mx > 0.0, mx, 1.0)
+    rgba = np.zeros((size, size, 4), dtype=np.uint8)
+    rgba[..., 0] = np.clip(255.0 * lB / mx, 0, 255)
+    rgba[..., 1] = np.clip(255.0 * lG / mx, 0, 255)
+    rgba[..., 2] = np.clip(255.0 * lR / mx, 0, 255)
+    rgba[..., 3] = np.where(inside, 255, 0)
+    buf = QtGui.QImage(rgba.data, size, size, 4 * size, QtGui.QImage.Format.Format_ARGB32)
+    p = QtGui.QPainter(img)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    p.drawImage(0, 0, buf)
+    p.setPen(QtGui.QPen(QtCore.Qt.GlobalColor.white, 1.5))
+    p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(xB, yB), QtCore.QPointF(xR, yR), QtCore.QPointF(xG, yG)]))
+    p.setFont(QtGui.QFont("Sans", 8, QtGui.QFont.Weight.Bold))
+    p.drawText(QtCore.QRectF(0, 0, size, yB - 1), QtCore.Qt.AlignmentFlag.AlignCenter, f"{f_b:g}Hz")
+    p.setPen(QtGui.QColor(255, 110, 110))
+    p.drawText(QtCore.QRectF(0, yR + 1, size * 0.5, size - yR - 1), QtCore.Qt.AlignmentFlag.AlignCenter, f"{f_r:g}Hz")
+    p.setPen(QtGui.QColor(110, 255, 110))
+    p.drawText(QtCore.QRectF(size * 0.5, yG + 1, size * 0.5, size - yG - 1), QtCore.Qt.AlignmentFlag.AlignCenter, f"{f_g:g}Hz")
+    p.end()
+    return QtGui.QPixmap.fromImage(img)
 
 
 class PickViewBox(pg.ViewBox):
@@ -70,7 +122,7 @@ class PickViewBox(pg.ViewBox):
 
 
 class VelocityPicker(QtWidgets.QMainWindow):
-    def __init__(self, segy_path=None, picks_path=None):
+    def __init__(self, segy_path=None, picks_path=None, abs_offsets=True):
         super().__init__()
         self.setWindowTitle("NMO Velocity Picker")
         self.resize(1500, 850)
@@ -82,9 +134,20 @@ class VelocityPicker(QtWidgets.QMainWindow):
         self.spec_cache = {}
         self.t0s = self.vels = None
         self.S = None
+        self._disp_raw = None          # gather as displayed (band-pass and AGC applied if enabled)
+        self._filt_cache = {}          # (cdp, (f_low, f_high)) -> band-passed gather
+        self._mix_cache = {}           # (cdp, band-pass, interpolation, spatial params) -> spatially filtered gather
+        self._ip_cache = {}            # (cdp, band-pass, interpolation params) -> (interpolated gather, offsets)
+        self._ip_msgs = {}             # cdp -> why the interpolation could not be applied
+        self._cols = None              # image column -> trace index (true-offset display)
+        self._rect = None              # image rectangle (offset x time) of the gather panels
+        self.n_negative = 0            # negative-offset traces in the file
         self.dirty = False
 
         self._build_ui()
+        self.abs_chk.blockSignals(True)
+        self.abs_chk.setChecked(abs_offsets)
+        self.abs_chk.blockSignals(False)
         self._recompute_timer = QtCore.QTimer(singleShot=True, interval=250)
         self._recompute_timer.timeout.connect(self._recompute_spectrum)
 
@@ -102,6 +165,10 @@ class VelocityPicker(QtWidgets.QMainWindow):
 
         bar = QtWidgets.QHBoxLayout()
         lay.addLayout(bar)
+        bar2 = QtWidgets.QHBoxLayout()          # second row: gather display / processing
+        lay.addLayout(bar2)
+        bar3 = QtWidgets.QHBoxLayout()          # third row: offset interpolation
+        lay.addLayout(bar3)
 
         def button(text, slot, tip=""):
             b = QtWidgets.QPushButton(text)
@@ -120,28 +187,167 @@ class VelocityPicker(QtWidgets.QMainWindow):
         button("▶", lambda: self.step_cdp(+1), "Next CDP (Right)")
         bar.addSpacing(12)
         button("Auto-pick (A)", self.auto_pick)
-        button("Copy prev (C)", self.copy_prev)
+        button("Copy nearest (C)", self.copy_nearest,
+               "Copy the picks of the nearest CDP that has picks (by CDP number, before or after; ties go to the lower CDP)")
         button("Clear (Del)", self.clear_picks)
         bar.addSpacing(12)
 
-        bar.addWidget(QtWidgets.QLabel("Stretch mute %"))
+        self.abs_chk = QtWidgets.QCheckBox("|offset|")
+        self.abs_chk.setToolTip("Fold split-spread gathers: use the ABSOLUTE offset and order traces by it. Moveout depends on "
+                                "|offset| only, so neighbouring traces then have similar moveout, which is what the spatial "
+                                "mean/median filter needs. Untick to see signed offsets.")
+        self.abs_chk.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.abs_chk.toggled.connect(self._on_abs_toggled)
+        bar2.addWidget(self.abs_chk)
+        bar2.addSpacing(12)
+        bar2.addWidget(QtWidgets.QLabel("Stretch mute %"))
         self.stretch_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.stretch_slider.setRange(5, 100)
         self.stretch_slider.setValue(30)
         self.stretch_slider.setFixedWidth(110)
         self.stretch_slider.valueChanged.connect(self._on_stretch)
-        bar.addWidget(self.stretch_slider)
+        bar2.addWidget(self.stretch_slider)
         self.stretch_lbl = QtWidgets.QLabel("30")
         self.stretch_lbl.setMinimumWidth(24)
-        bar.addWidget(self.stretch_lbl)
+        bar2.addWidget(self.stretch_lbl)
 
-        bar.addWidget(QtWidgets.QLabel("Gain"))
+        bar2.addWidget(QtWidgets.QLabel("Gain"))
         self.gain_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.gain_slider.setRange(5, 100)
         self.gain_slider.setValue(40)
         self.gain_slider.setFixedWidth(90)
         self.gain_slider.valueChanged.connect(self._update_levels)
-        bar.addWidget(self.gain_slider)
+        bar2.addWidget(self.gain_slider)
+
+        self.agc_chk = QtWidgets.QCheckBox("AGC")
+        self.agc_chk.setChecked(True)
+        self.agc_chk.setToolTip("Automatic gain control on the two gather panels (display only: "
+                                "semblance, NMO correction and exports use the unscaled data)")
+        self.agc_chk.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.agc_chk.toggled.connect(self._on_agc_changed)
+        bar2.addWidget(self.agc_chk)
+        self.agc_spin = QtWidgets.QSpinBox()
+        self.agc_spin.setRange(20, 5000)
+        self.agc_spin.setValue(500)
+        self.agc_spin.setSingleStep(50)
+        self.agc_spin.setSuffix(" ms")
+        self.agc_spin.setToolTip("AGC window length. Shorter = stronger equalisation (and more risk of "
+                                 "boosting noise); longer = gentler.")
+        self.agc_spin.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+        self.agc_spin.valueChanged.connect(self._on_agc_changed)
+        bar2.addWidget(self.agc_spin)
+        self.agc_type = QtWidgets.QComboBox()
+        for key, label in core.AGC_METHODS.items():
+            self.agc_type.addItem(label, key)
+        self.agc_type.setToolTip("AGC amplitude measure: RMS (root-mean-square) or Mean |a| (mean absolute amplitude) "
+                                 "in the sliding window. Display only.")
+        self.agc_type.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+        self.agc_type.currentIndexChanged.connect(self._on_agc_changed)
+        bar2.addWidget(self.agc_type)
+        bar2.addSpacing(16)
+
+        self.bp_chk = QtWidgets.QCheckBox("Band-pass")
+        self.bp_chk.setToolTip("Zero-phase Butterworth band-pass applied to the INPUT gathers: it affects the displayed "
+                               "gathers, the velocity spectrum and the NMO panel. Exports stay unfiltered unless you "
+                               "tick the option in the Export NMO menu.")
+        self.bp_chk.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.bp_chk.toggled.connect(self._apply_filter_change)
+        bar2.addWidget(self.bp_chk)
+
+        def hz_spin(val, tip):
+            s = QtWidgets.QDoubleSpinBox()
+            s.setRange(0.0, 500.0)
+            s.setDecimals(1)
+            s.setSingleStep(1.0)
+            s.setValue(val)
+            s.setSuffix(" Hz")
+            s.setToolTip(tip)
+            s.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+            s.valueChanged.connect(self._filter_spin_changed)
+            return s
+        bar2.addWidget(QtWidgets.QLabel("low"))
+        self.bp_lo = hz_spin(8.0, "Low cut (-6 dB corner). 0 = no low cut.")
+        bar2.addWidget(self.bp_lo)
+        bar2.addWidget(QtWidgets.QLabel("high"))
+        self.bp_hi = hz_spin(60.0, "High cut (-6 dB corner). Set to the Nyquist frequency for no high cut.")
+        bar2.addWidget(self.bp_hi)
+        bar2.addSpacing(16)
+
+        bar2.addWidget(QtWidgets.QLabel("Spatial filter"))
+        self.sf_box = QtWidgets.QComboBox()
+        self.sf_box.addItem("Off", None)
+        for key, label in core.SPATIAL_FILTERS.items():
+            self.sf_box.addItem(label, key)
+        self.sf_box.setToolTip("CDP-offset spatial filter on the INPUT gathers (after the band-pass). Averages or takes the "
+                               "median over adjacent CDPs and offsets to suppress random noise. Best on flat (NMO-corrected) "
+                               "gathers: it smears dipping or hyperbolic events and flattens AVO trends.")
+        self.sf_box.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+        self.sf_box.currentIndexChanged.connect(self._apply_filter_change)
+        bar2.addWidget(self.sf_box)
+
+        def n_spin(val, hi, tip):
+            s = QtWidgets.QSpinBox()
+            s.setRange(1, hi)
+            s.setSingleStep(2)                               # odd window sizes only
+            s.setValue(val)
+            s.setToolTip(tip)
+            s.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+            s.valueChanged.connect(self._sf_spin_changed)
+            return s
+        bar2.addWidget(QtWidgets.QLabel("CDPs"))
+        self.sf_ncdp = n_spin(3, 15, "Number of adjacent CDPs in the window (odd). 1 = no CDP averaging.")
+        bar2.addWidget(self.sf_ncdp)
+        bar2.addWidget(QtWidgets.QLabel("offsets"))
+        self.sf_noff = n_spin(3, 21, "Offset window in median trace spacings (odd): half-width = (n-1)/2 x the median spacing. "
+                                     "Neighbouring CDPs rarely share exact offsets, so 1 only matches identical offsets.")
+        bar2.addWidget(self.sf_noff)
+        bar2.addStretch(1)
+
+        bar3.addWidget(QtWidgets.QLabel("Offset interpolation"))
+        self.ip_box = QtWidgets.QComboBox()
+        self.ip_box.addItem("Off", None)
+        for key, label in core.INTERPOLATORS.items():
+            self.ip_box.addItem(label, key)
+        self.ip_box.setToolTip("Fill in missing traces / regularise the offsets of the INPUT gathers (after the band-pass, before the "
+                               "spatial filter). MWNI handles irregular offsets directly. Spitz f-x prediction needs the traces on a "
+                               "regular lattice WITH consecutive traces, and says why when it cannot run. Works best on NMO-corrected "
+                               "(flat) gathers: steep or hyperbolic events are spatially aliased at sparse spacing.")
+        self.ip_box.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+        self.ip_box.currentIndexChanged.connect(self._apply_filter_change)
+        bar3.addWidget(self.ip_box)
+
+        def ip_spin(cls, lo, hi, val, tip, **kw):
+            s = cls()
+            s.setRange(lo, hi)
+            s.setValue(val)
+            s.setToolTip(tip)
+            s.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+            for k, v in kw.items():
+                getattr(s, k)(v)
+            s.valueChanged.connect(self._ip_spin_changed)
+            return s
+        bar3.addWidget(QtWidgets.QLabel("grid"))
+        self.ip_dx = ip_spin(QtWidgets.QSpinBox, 1, 1000, 50, "MWNI: output offset spacing (m). Every CDP lands on multiples of it, "
+                             "inside its own offset range (no extrapolation). Spitz ignores it (it uses the data's own lattice, halved).",
+                             setSuffix=" m")
+        bar3.addWidget(self.ip_dx)
+        bar3.addWidget(QtWidgets.QLabel("f max"))
+        self.ip_fmax = ip_spin(QtWidgets.QSpinBox, 5, 250, 60, "Highest frequency that is interpolated. Above it the output is zero, "
+                               "so keep it at or above the band-pass high cut.", setSuffix=" Hz")
+        bar3.addWidget(self.ip_fmax)
+        bar3.addWidget(QtWidgets.QLabel("dip limit"))
+        self.ip_vmin = ip_spin(QtWidgets.QSpinBox, 0, 200000, 0, "MWNI: lowest apparent velocity allowed in the model (dip fan). "
+                               "none = no limit. For NMO-corrected, nearly flat gathers 30000-100000 gave the best hold-out results on "
+                               "real data; do NOT use a tight limit on uncorrected (hyperbolic) gathers, it would flatten the events.",
+                               setSpecialValueText="none", setSingleStep=1000, setSuffix=" m/s")
+        bar3.addWidget(self.ip_vmin)
+        bar3.addWidget(QtWidgets.QLabel("damping"))
+        self.ip_mu = ip_spin(QtWidgets.QDoubleSpinBox, 0.001, 10.0, 1.0, "MWNI damping relative to the model energy. Higher suppresses noise "
+                             "(1 reduces it; 1e-3 amplified it 1.7x in tests); lower it for very clean data.", setDecimals=3, setSingleStep=0.1)
+        bar3.addWidget(self.ip_mu)
+        bar3.addStretch(1)
+        self._filter_timer = QtCore.QTimer(singleShot=True, interval=200)     # debounce typing / arrow clicks
+        self._filter_timer.timeout.connect(self._apply_filter_change)
 
         def spin(lo, hi, val, step, tip):
             s = QtWidgets.QSpinBox()
@@ -171,8 +377,38 @@ class VelocityPicker(QtWidgets.QMainWindow):
             self.method_box.addItem(label, key)
         self.method_box.setToolTip("Semblance type used for the velocity spectrum and auto-pick")
         self.method_box.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
-        self.method_box.currentIndexChanged.connect(self._schedule_recompute)
+        self.method_box.currentIndexChanged.connect(self._on_method_changed)
         bar.addWidget(self.method_box)
+
+        self._rgb_widgets = []
+        for ch, val, color, tip in (
+            ("R", 10.0, "#e04040", "Low main frequency mapped to Red (Hz)"),
+            ("G", 15.0, "#30a030", "Mid main frequency mapped to Green (Hz)"),
+            ("B", 20.0, "#4070e0", "High main frequency mapped to Blue (Hz)"),
+        ):
+            lbl = QtWidgets.QLabel(ch)
+            lbl.setStyleSheet(f"color:{color}; font-weight:bold;")
+            s = QtWidgets.QDoubleSpinBox()
+            s.setRange(0.5, 500.0)
+            s.setDecimals(1)
+            s.setSingleStep(1.0)
+            s.setValue(val)
+            s.setSuffix(" Hz")
+            s.setToolTip(tip)
+            s.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
+            s.valueChanged.connect(self._rgb_spin_changed)
+            bar.addWidget(lbl)
+            bar.addWidget(s)
+            self._rgb_widgets.extend((lbl, s))
+            setattr(self, f"rgb_{ch.lower()}", s)
+        self.rgb_env_chk = QtWidgets.QCheckBox("Envelope")
+        self.rgb_env_chk.setToolTip("Use demeaned analytic envelope semblance per RGB frequency band (phase-insensitive)")
+        self.rgb_env_chk.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.rgb_env_chk.toggled.connect(self._rgb_spin_changed)
+        bar.addWidget(self.rgb_env_chk)
+        self._rgb_widgets.append(self.rgb_env_chk)
+        for w in self._rgb_widgets:
+            w.setVisible(False)
         bar.addWidget(QtWidgets.QLabel("Sem max"))
         self.smax_spin = QtWidgets.QDoubleSpinBox()
         self.smax_spin.setRange(0.0, 1.0)
@@ -194,6 +430,10 @@ class VelocityPicker(QtWidgets.QMainWindow):
         menu = QtWidgets.QMenu(self)
         menu.addAction("This CDP  ->  SEG-Y", self.export_nmo_current)
         menu.addAction("All CDPs (interpolated velocity field)  ->  SEG-Y + stack", self.export_nmo_all)
+        menu.addSeparator()
+        self.export_filtered_act = menu.addAction("Include the input filters (band-pass, spatial) in exported gathers")
+        self.export_filtered_act.setCheckable(True)
+        self.export_filtered_act.setChecked(False)
         self.export_btn.setMenu(menu)
         bar.addWidget(self.export_btn)
 
@@ -225,7 +465,17 @@ class VelocityPicker(QtWidgets.QMainWindow):
 
         self.img_raw = pg.ImageItem(); self.img_raw.setLookupTable(GRAY.getLookupTable(0, 1, 256))
         self.img_nmo = pg.ImageItem(); self.img_nmo.setLookupTable(GRAY.getLookupTable(0, 1, 256))
-        self.img_sem = pg.ImageItem(); self.img_sem.setLookupTable(JET.getLookupTable(0, 1, 256))
+        self._sem_lut = JET.getLookupTable(0, 1, 256)
+        self.img_sem = pg.ImageItem(); self.img_sem.setLookupTable(self._sem_lut)
+        self._rgb_legend = QtWidgets.QGraphicsPixmapItem()
+        self._rgb_legend.setParentItem(self.sem_vb)
+        self._rgb_legend.setZValue(100)
+        self._rgb_legend.setVisible(False)
+        self.sem_vb.sigResized.connect(self._place_rgb_legend)
+        # thousands of samples are squeezed into a few hundred screen pixels: average them (anti-aliased)
+        # instead of dropping samples, otherwise aliasing makes the data look noisier than it is
+        self.img_raw.setAutoDownsample(True)
+        self.img_nmo.setAutoDownsample(True)
         self.p_raw.addItem(self.img_raw)
         self.p_nmo.addItem(self.img_nmo)
         self.p_sem.addItem(self.img_sem)
@@ -254,7 +504,7 @@ class VelocityPicker(QtWidgets.QMainWindow):
             QtGui.QShortcut(QtGui.QKeySequence(key), self, activated=slot)
         sc("Left", lambda: self.step_cdp(-1)); sc("PgUp", lambda: self.step_cdp(-1))
         sc("Right", lambda: self.step_cdp(+1)); sc("PgDown", lambda: self.step_cdp(+1))
-        sc("A", self.auto_pick); sc("C", self.copy_prev); sc("Del", self.clear_picks)
+        sc("A", self.auto_pick); sc("C", self.copy_nearest); sc("Del", self.clear_picks)
         sc("Ctrl+S", self.save_picks); sc("Ctrl+O", self.open_segy_dialog)
 
     # ----------------------------------------------------------- data loading
@@ -266,13 +516,23 @@ class VelocityPicker(QtWidgets.QMainWindow):
     def load_segy(self, path):
         self.status.setText(f"Reading {path} ...")
         QtWidgets.QApplication.processEvents()
-        self.gathers, self.dt = core.read_gathers(path)
-        self.cdps = sorted(self.gathers)
         self.segy_path = path
+        self._read_gathers(path)
         if self.picks_path is None:
             self.picks_path = os.path.splitext(path)[0] + ".picks.json"
         self.picks = {}
         self.spec_cache.clear()
+        self._filt_cache.clear()
+        self._mix_cache.clear()
+        self._ip_cache.clear()
+        self._ip_msgs.clear()
+        nyq = 0.5 / self.dt
+        for s in (self.bp_lo, self.bp_hi):
+            s.blockSignals(True); s.setMaximum(nyq); s.blockSignals(False)
+        self.bp_hi.blockSignals(True); self.bp_hi.setValue(min(self.bp_hi.value(), nyq)); self.bp_hi.blockSignals(False)
+        rgb_max = max(1.0, nyq - 0.5)
+        for s in (self.rgb_r, self.rgb_g, self.rgb_b):
+            s.blockSignals(True); s.setMaximum(rgb_max); s.setValue(min(s.value(), rgb_max)); s.blockSignals(False)
         self.cdp_box.blockSignals(True)
         self.cdp_box.clear()
         for c in self.cdps:
@@ -285,23 +545,29 @@ class VelocityPicker(QtWidgets.QMainWindow):
         self.p_int.setXRange(self.vmin_spin.value(), self.vmax_spin.value(), padding=0)
         self.set_cdp(self.cdps[0])
 
+    def _read_gathers(self, path):
+        """(Re)read the gathers with the current |offset| setting."""
+        self.gathers, self.dt = core.read_gathers(path, abs_offsets=self.abs_chk.isChecked())
+        self.cdps = sorted(self.gathers)
+        self.n_negative = core.negative_offset_count(path)
+
+    def _on_abs_toggled(self, *_):
+        if self.segy_path is None:
+            return
+        self._read_gathers(self.segy_path)
+        self.spec_cache.clear()
+        self._filt_cache.clear()
+        self._mix_cache.clear()
+        self._ip_cache.clear()
+        self._ip_msgs.clear()
+        self.set_cdp(self.cdp if self.cdp in self.gathers else self.cdps[0])      # picks are kept
+
     def set_cdp(self, cdp):
         self.cdp = cdp
         self.cdp_box.blockSignals(True)
         self.cdp_box.setCurrentIndex(self.cdps.index(cdp))
         self.cdp_box.blockSignals(False)
-        g, offs = self.gathers[cdp]
-        nx, nt = g.shape
-        dx = (offs[-1] - offs[0]) / max(nx - 1, 1)
-        rect = QtCore.QRectF(offs[0] - dx / 2, 0, offs[-1] - offs[0] + dx, nt * self.dt)
-        self.img_raw.setImage(g, autoLevels=False)
-        self.img_raw.setRect(rect)
-        # setRect scales by the item's current image size, so the item must hold data first
-        # (otherwise the very first CDP shown after opening a file renders as a blank panel).
-        self.img_nmo.setImage(g, autoLevels=False)
-        self.img_nmo.setRect(rect)
-        self.p_raw.setXRange(rect.left(), rect.right(), padding=0)
-        self.p_nmo.setXRange(rect.left(), rect.right(), padding=0)
+        self._place_gather_images(reset_view=True)
         self._update_levels()
         self._compute_spectrum_for_current()
         self.refresh()
@@ -322,9 +588,44 @@ class VelocityPicker(QtWidgets.QMainWindow):
     def method(self):
         return self.method_box.currentData()
 
+    def _is_rgb(self):
+        return self.method in ("rgb", "rgb_gauss")
+
+    def rgb_freqs(self):
+        return (self.rgb_r.value(), self.rgb_g.value(), self.rgb_b.value())
+
+    def _on_method_changed(self, *_):
+        is_rgb = self._is_rgb()
+        for w in self._rgb_widgets:
+            w.setVisible(is_rgb)
+        self._update_rgb_legend()
+        self._schedule_recompute()
+
+    def _rgb_spin_changed(self, *_):
+        if self._is_rgb():
+            self._update_rgb_legend()
+            self._schedule_recompute()
+
+    def _update_rgb_legend(self):
+        is_rgb = self._is_rgb()
+        self._rgb_legend.setVisible(is_rgb)
+        if is_rgb:
+            self._rgb_legend.setPixmap(make_rgb_triangle_pixmap(*self.rgb_freqs()))
+            self._place_rgb_legend()
+
+    def _place_rgb_legend(self, *_):
+        if not self._rgb_legend.isVisible():
+            return
+        r = self.sem_vb.boundingRect()
+        pm = self._rgb_legend.pixmap()
+        self._rgb_legend.setPos(max(0.0, r.right() - pm.width() - 8),
+                                max(0.0, r.bottom() - pm.height() - 8))
+
     def _spec_key(self):
         return (self.cdp, self.vmin_spin.value(), self.vmax_spin.value(), self.dv_spin.value(),
-                self.win_spin.value(), self.stretch_slider.value(), self.method)
+                self.win_spin.value(), self.stretch_slider.value(), self.method,
+                (self.rgb_freqs(), self.rgb_env_chk.isChecked()) if self._is_rgb() else None,
+                self.filter_params(), self.interp_params(), self.spatial_params())
 
     def _compute_spectrum_for_current(self):
         key = self._spec_key()
@@ -335,15 +636,28 @@ class VelocityPicker(QtWidgets.QMainWindow):
         else:
             self.status.setText(f"Computing velocity spectrum ({core.SEMBLANCE_METHODS[self.method]}) ...")
             QtWidgets.QApplication.processEvents()
-            g, offs = self.gathers[self.cdp]
-            self.S = core.velocity_spectrum(g, offs, self.dt, self.t0s, self.vels, self.method,
-                                            window_s=self.win_spin.value() / 1000.0,
-                                            stretch=self.stretch_slider.value() / 100.0)
+            g, offs = self.gather(self.cdp)
+            self.S = core.velocity_spectrum(
+                g, offs, self.dt, self.t0s, self.vels, self.method,
+                window_s=self.win_spin.value() / 1000.0,
+                stretch=self.stretch_slider.value() / 100.0,
+                rgb_freqs=self.rgb_freqs(),
+                rgb_envelope=self.rgb_env_chk.isChecked(),
+            )
             self.spec_cache[key] = self.S
         dv, dt0 = self.vels[1] - self.vels[0], self.t0s[1] - self.t0s[0]
-        self.p_sem.setTitle(f"Semblance: {core.SEMBLANCE_METHODS[self.method]}  "
+        if self.S.ndim == 3:
+            self.img_sem.setLookupTable(None)
+            self.img_sem.setImage(np.transpose(self.S, (1, 0, 2)), autoLevels=False)
+            fr, fg, fb = self.rgb_freqs()
+            extra = f" [R={fr:g}, G={fg:g}, B={fb:g} Hz]"
+        else:
+            self.img_sem.setLookupTable(self._sem_lut)
+            self.img_sem.setImage(self.S.T, autoLevels=False)
+            extra = ""
+        self._update_rgb_legend()
+        self.p_sem.setTitle(f"Semblance: {core.SEMBLANCE_METHODS[self.method]}{extra}  "
                             "(click=add, drag=move, right-click=delete)")
-        self.img_sem.setImage(self.S.T, autoLevels=False)
         self._update_sem_levels()
         self.img_sem.setRect(QtCore.QRectF(self.vels[0] - dv / 2, self.t0s[0] - dt0 / 2,
                                            self.vels[-1] - self.vels[0] + dv,
@@ -370,12 +684,215 @@ class VelocityPicker(QtWidgets.QMainWindow):
         self.refresh(nmo_only=True)          # NMO panel updates instantly
         self._schedule_recompute()           # spectrum follows after a short pause
 
+    # ---------------------------------------------------------------- band-pass
+    def filter_params(self):
+        """(f_low, f_high) in Hz if the band-pass is on and valid, else None."""
+        if not self.bp_chk.isChecked():
+            return None
+        lo, hi = self.bp_lo.value(), self.bp_hi.value()
+        nyq = 0.5 / self.dt
+        if (hi > 0 and lo >= hi) or lo >= nyq:
+            return None
+        if lo <= 0 and hi >= nyq:
+            return None
+        return (lo, hi)
+
+    def spatial_params(self):
+        """(method, n_cdp, n_off) if a spatial filter is selected and does anything, else None."""
+        method = self.sf_box.currentData()
+        nc, no = self.sf_ncdp.value(), self.sf_noff.value()
+        if method is None or (nc == 1 and no == 1):
+            return None
+        return (method, nc, no)
+
+    def _bp_gather(self, cdp):
+        """(gather, offsets) after the band-pass only (cached)."""
+        g, offs = self.gathers[cdp]
+        p = self.filter_params()
+        if p is None:
+            return g, offs
+        key = (cdp, p)
+        if key not in self._filt_cache:
+            self._filt_cache[key] = core.bandpass(g, self.dt, p[0], p[1])
+        return self._filt_cache[key], offs
+
+    def interp_params(self):
+        """(method, dx, fmax, vmin or None, mu) if offset interpolation is selected, else None."""
+        method = self.ip_box.currentData()
+        if method is None:
+            return None
+        return (method, float(self.ip_dx.value()), float(self.ip_fmax.value()),
+                float(self.ip_vmin.value()) or None, float(self.ip_mu.value()))
+
+    def _ip_gather(self, cdp):
+        """(gather, offsets) after band-pass and offset interpolation (cached). If the chosen method cannot run on this
+        geometry the gather is returned unchanged and the reason is kept in self._ip_msgs[cdp]."""
+        g, offs = self._bp_gather(cdp)
+        ip = self.interp_params()
+        if ip is None:
+            return g, offs
+        key = (cdp, self.filter_params(), ip)
+        if key not in self._ip_cache:
+            method, dx, fmax, vmin, mu = ip
+            self.status.setText(f"Interpolating CDP {cdp} ({core.INTERPOLATORS[method]}) ...")
+            QtWidgets.QApplication.processEvents()
+            try:
+                kw = dict(mu=mu, vmin=vmin) if method == "mwni" else {}
+                self._ip_cache[key] = core.interpolate_gather(g, offs, self.dt, method, dx=dx, fmax=fmax, **kw)
+                self._ip_msgs.pop(cdp, None)
+            except ValueError as e:
+                self._ip_cache[key] = (g, offs)
+                self._ip_msgs[cdp] = str(e)
+        return self._ip_cache[key]
+
+    def gather(self, cdp):
+        """(gather, offsets) used for display, spectrum and NMO: input filters applied if enabled (cached).
+        Order: band-pass (per trace) -> offset interpolation -> CDP-offset spatial filter -> (AGC, display only)."""
+        g, offs = self._ip_gather(cdp)
+        sp = self.spatial_params()
+        if sp is None:
+            return g, offs
+        key = (cdp, self.filter_params(), self.interp_params(), sp)
+        if key not in self._mix_cache:
+            method, nc, no = sp
+            block = {c: self._ip_gather(c) for c in core.neighbor_cdps(self.cdps, cdp, nc)}
+            self._mix_cache[key] = core.spatial_filter(block, cdp, method, nc, no)
+        return self._mix_cache[key], offs
+
+    def _ip_spin_changed(self, *_):
+        if self.interp_params() is not None:
+            self._filter_timer.start()
+
+    def _filter_spin_changed(self, *_):
+        if self.bp_chk.isChecked():
+            self._filter_timer.start()
+
+    def _sf_spin_changed(self, *_):
+        for s in (self.sf_ncdp, self.sf_noff):             # window sizes must be odd: bump an even entry up by one
+            if s.value() % 2 == 0:
+                s.blockSignals(True)
+                s.setValue(min(s.value() + 1, s.maximum()))
+                s.blockSignals(False)
+        if self.spatial_params() is not None:
+            self._filter_timer.start()
+
+    def _apply_filter_change(self, *_):
+        self._filt_cache.clear()
+        self._mix_cache.clear()
+        self._ip_cache.clear()
+        self._ip_msgs.clear()
+        if self.cdp is None:
+            return
+        self._refresh_gather_display()                 # gathers update at once
+        self.refresh()                                 # status bar shows the active input filters
+        self._schedule_recompute()                     # the spectrum follows after a short pause
+
+    def _input_filter_note(self):
+        """Status-bar text listing the active input filters (and why one is not applied)."""
+        parts = []
+        if self.abs_chk.isChecked() and self.n_negative:
+            parts.append("offsets folded to |offset|")
+        if self.bp_chk.isChecked():
+            p = self.filter_params()
+            parts.append(f"band-pass {p[0]:g}-{p[1]:g} Hz" if p else
+                         f"band-pass not applied: low cut must be below the high cut and below Nyquist ({0.5 / self.dt:.0f} Hz)")
+        ip = self.interp_params()
+        if ip:
+            gi, oi = self._ip_gather(self.cdp)
+            if self._ip_msgs.get(self.cdp):
+                parts.append(f"{core.INTERPOLATORS[ip[0]]} NOT applied: {self._ip_msgs[self.cdp]}")
+            else:
+                n_in = len(self.gathers[self.cdp][1])
+                txt = f"{core.INTERPOLATORS[ip[0]]}: {n_in} -> {len(oi)} traces"
+                if ip[0] == "mwni":
+                    txt += f" on a {ip[1]:g} m grid" + (f", dip limit {ip[3]:g} m/s" if ip[3] else "")
+                parts.append(txt + f", f <= {ip[2]:g} Hz")
+        sp = self.spatial_params()
+        if sp:
+            hw = core.window_half_width({self.cdp: self.gather(self.cdp)}, self.cdp, sp[2])
+            txt = f"{sp[0]} {sp[1]} CDP x {sp[2]} offsets (+-{hw:.0f} m)"
+            used = core.neighbor_cdps(self.cdps, self.cdp, sp[1])
+            if len(self.cdps) == 1 and sp[1] > 1:
+                txt += ", only one CDP in this file so no CDP averaging"
+            elif sp[1] > 1:
+                txt += f", CDPs {used[0]}..{used[-1]} ({len(used)} used)"
+            parts.append(txt)
+        return f"   [input filters: {'; '.join(parts)}]" if parts else ""
+
+    def _filter_desc(self):
+        """Short description of the active input filters for export messages, or None."""
+        parts = []
+        p = self.filter_params()
+        if p:
+            parts.append(f"band-pass {p[0]:g}-{p[1]:g} Hz")
+        sp = self.spatial_params()
+        if sp:
+            parts.append(f"{sp[0]} {sp[1]}x{sp[2]}")
+        return " + ".join(parts) or None
+
+    def _interp_export_blocked(self):
+        """Interpolated traces have no source trace headers, so exporting them is not supported."""
+        if self.export_filtered_act.isChecked() and self.interp_params() is not None:
+            self.status.setText("Export NMO: interpolated gathers cannot be exported (the new traces have no source headers). "
+                                "Untick 'Include the input filters in exported gathers' to export the original traces, or turn "
+                                "offset interpolation off.")
+            return True
+        return False
+
+    def _export_gathers(self):
+        """Gathers written by the NMO export: unfiltered unless the menu option is ticked."""
+        desc = self._filter_desc()
+        if self.export_filtered_act.isChecked() and desc is not None:
+            return {c: self.gather(c) for c in self.cdps}, desc
+        return self.gathers, None
+
+    def _display(self, g):
+        """Gather as shown on screen: AGC applied if enabled. Display only."""
+        if self.agc_chk.isChecked():
+            return core.agc(g, self.dt, self.agc_spin.value() / 1000.0, method=self.agc_type.currentData())
+        return g
+
+    def _on_agc_changed(self, *_):
+        if self.cdp is None:
+            return
+        self._refresh_gather_display()
+
+    def _place_gather_images(self, reset_view):
+        """(Re)draw both gather panels from the current input-filtered gather (AGC if enabled).
+
+        The display geometry (which image column shows which trace, and the image rectangle) is recomputed every
+        time, because offset interpolation changes the number and positions of the traces. Traces are drawn at
+        their TRUE offsets with a width reaching half way to their neighbours, so irregular geometry lines up with
+        the moveout curves."""
+        g, offs = self.gather(self.cdp)
+        nt = g.shape[1]
+        cols, x_left, step = core.display_columns(offs)
+        rect = QtCore.QRectF(x_left, 0, len(cols) * step, nt * self.dt)
+        moved = self._rect is None or rect != self._rect
+        self._cols, self._rect = cols, rect
+        self._disp_raw = self._display(g)
+        self.img_raw.setImage(self._disp_raw[cols], autoLevels=False)
+        self.img_raw.setRect(rect)
+        # setRect scales by the item's current image size, so the item must hold data first
+        # (otherwise the very first CDP shown after opening a file renders as a blank panel).
+        self.img_nmo.setImage(self._disp_raw[cols], autoLevels=False)
+        self.img_nmo.setRect(rect)
+        if reset_view or moved:
+            self.p_raw.setXRange(rect.left(), rect.right(), padding=0)
+            self.p_nmo.setXRange(rect.left(), rect.right(), padding=0)
+
+    def _refresh_gather_display(self):
+        """Re-render both gather panels after a change of AGC, filters or interpolation."""
+        self._place_gather_images(reset_view=False)
+        self._update_levels()
+        self.refresh(nmo_only=True)
+
     def _update_levels(self, *_):
         if self.cdp is None:
             return
-        g, _ = self.gathers[self.cdp]
-        # clip level from a high percentile of |amplitude|; larger Gain slider -> smaller clip -> stronger display
-        clip = float(np.percentile(np.abs(g), 99.9)) * (40.0 / self.gain_slider.value())
+        # clip level from a high percentile of the DISPLAYED |amplitude| (after AGC if on);
+        # larger Gain slider -> smaller clip -> stronger display
+        clip = float(np.percentile(np.abs(self._disp_raw), 99.9)) * (40.0 / self.gain_slider.value())
         self.img_raw.setLevels((-clip, clip))
         self.img_nmo.setLevels((-clip, clip))
 
@@ -426,16 +943,27 @@ class VelocityPicker(QtWidgets.QMainWindow):
             self.picks[self.cdp] = []
             self._changed()
 
-    def copy_prev(self):
+    def copy_nearest(self):
+        """Copy the picks of the nearest other CDP that has picks into the current CDP (replacing its picks).
+
+        'Nearest' is by CDP number, in either direction; a tie goes to the lower CDP number."""
         if self.cdp is None:
             return
-        i = self.cdps.index(self.cdp)
-        for c in reversed(self.cdps[:i]):
-            if self.picks.get(c):
-                self.picks[self.cdp] = [list(p) for p in self.picks[c]]
-                self._changed()
-                return
-        self.status.setText("No earlier CDP has picks to copy.")
+        cands = [c for c in self.cdps if c != self.cdp and self.picks.get(c)]
+        if not cands:
+            self.status.setText("No other CDP has picks to copy.")
+            return
+        src = min(cands, key=lambda c: (abs(c - self.cdp), c))
+        replaced = len(self.picks.get(self.cdp, []))
+        self.picks[self.cdp] = [list(p) for p in self.picks[src]]
+        self._changed()
+        d = abs(src - self.cdp)
+        self.status.setText(self.status.text() + f"   copied {len(self.picks[self.cdp])} picks from CDP {src} "
+                            f"({d} CDP{'s' if d != 1 else ''} away" + (f"; replaced {replaced} existing" if replaced else "") + ")")
+
+    def copy_prev(self):
+        """Deprecated name kept for scripts: now identical to copy_nearest."""
+        self.copy_nearest()
 
     def auto_pick(self):
         if self.cdp is None:
@@ -454,11 +982,11 @@ class VelocityPicker(QtWidgets.QMainWindow):
     def refresh(self, nmo_only=False):
         if self.cdp is None:
             return
-        g, offs = self.gathers[self.cdp]
+        g, offs = self.gather(self.cdp)
         P = self.picks.get(self.cdp, [])
         t = np.array([p[0] for p in P]); v = np.array([p[1] for p in P])
         gc = core.nmo(g, offs, self.dt, t, v, self.stretch_slider.value() / 100.0)
-        self.img_nmo.setImage(gc, autoLevels=False)
+        self.img_nmo.setImage(self._display(gc)[self._cols], autoLevels=False)
         if nmo_only:
             return
         # picks on semblance
@@ -482,6 +1010,7 @@ class VelocityPicker(QtWidgets.QMainWindow):
         # status
         n_picked = sum(1 for c in self.cdps if self.picks.get(c))
         msg = f"CDP {self.cdp} ({self.cdps.index(self.cdp) + 1}/{len(self.cdps)})   picks: {len(P)}   CDPs picked: {n_picked}/{len(self.cdps)}"
+        msg += self._input_filter_note()
         if bad:
             tb = ", ".join(f"{ivs[k][0]:.2f}-{ivs[k][1]:.2f}s" for k in bad)
             msg += f"   ⚠ non-physical interval velocity: {tb}"
@@ -497,7 +1026,11 @@ class VelocityPicker(QtWidgets.QMainWindow):
             if self.S is not None and self.vels is not None:
                 i = int(np.clip(round((p.y() - self.t0s[0]) / (self.t0s[1] - self.t0s[0])), 0, len(self.t0s) - 1))
                 j = int(np.clip(round((p.x() - self.vels[0]) / (self.vels[1] - self.vels[0])), 0, len(self.vels) - 1))
-                txt += f"   semblance = {self.S[i, j]:.2f}"
+                if self.S.ndim == 3:
+                    r, g, b = self.S[i, j]
+                    txt += f"   RGB = ({r:.2f}, {g:.2f}, {b:.2f})"
+                else:
+                    txt += f"   semblance = {self.S[i, j]:.2f}"
             self.cursor_lbl.setText(txt)
 
     # ------------------------------------------------------------------- I/O
@@ -546,6 +1079,10 @@ class VelocityPicker(QtWidgets.QMainWindow):
                 f.write(f"{c} " + " ".join(f"{x:.0f}" for x in row) + "\n")
         self.status.setText(f"Exported velocity field for {len(self.cdps)} CDPs -> {os.path.basename(path)}")
 
+    @staticmethod
+    def _filter_note(desc):
+        return f"   [{desc} applied]" if desc else "   [unfiltered data]"
+
     def _export_base(self):
         return os.path.splitext(self.segy_path)[0]
 
@@ -554,33 +1091,42 @@ class VelocityPicker(QtWidgets.QMainWindow):
         if self.cdp is None or not self.picks.get(self.cdp):
             self.status.setText("Export NMO: pick velocities for this CDP first.")
             return
+        if self._interp_export_blocked():
+            return
         dst = f"{self._export_base()}.nmo_cdp{self.cdp}.sgy"
         try:
-            info = core.export_nmo(self.segy_path, dst, self.gathers, self.dt, self.picks, [self.cdp],
-                                   stretch=self.stretch_slider.value() / 100.0, use_field=False)
+            gath, fp = self._export_gathers()
+            info = core.export_nmo(self.segy_path, dst, gath, self.dt, self.picks, [self.cdp],
+                                   stretch=self.stretch_slider.value() / 100.0, use_field=False,
+                                   abs_offsets=self.abs_chk.isChecked())
         except Exception as e:                       # report in the UI instead of crashing
             self.status.setText(f"Export NMO failed: {e}")
             return
-        self.status.setText(f"Exported {info['n_traces']} NMO-corrected traces (CDP {self.cdp}) -> {os.path.basename(dst)}")
+        self.status.setText(f"Exported {info['n_traces']} NMO-corrected traces (CDP {self.cdp}) -> {os.path.basename(dst)}"
+                            + self._filter_note(fp))
 
     def export_nmo_all(self):
         """NMO-correct every CDP with the interpolated velocity field; also write a stacked section."""
         if not any(self.picks.values()):
             self.status.setText("Export NMO: no picks yet.")
             return
+        if self._interp_export_blocked():
+            return
         base = self._export_base()
         dst, stk = f"{base}.nmo.sgy", f"{base}.stack.sgy"
         self.status.setText("Exporting NMO-corrected gathers for all CDPs ...")
         QtWidgets.QApplication.processEvents()
         try:
-            info = core.export_nmo(self.segy_path, dst, self.gathers, self.dt, self.picks, self.cdps,
-                                   stretch=self.stretch_slider.value() / 100.0, stack_path=stk, use_field=True)
+            gath, fp = self._export_gathers()
+            info = core.export_nmo(self.segy_path, dst, gath, self.dt, self.picks, self.cdps,
+                                   stretch=self.stretch_slider.value() / 100.0, stack_path=stk, use_field=True,
+                                   abs_offsets=self.abs_chk.isChecked())
         except Exception as e:
             self.status.setText(f"Export NMO failed: {e}")
             return
         npk = sum(1 for c in self.cdps if self.picks.get(c))
         self.status.setText(f"Exported {info['n_cdps']} CDPs / {info['n_traces']} traces -> {os.path.basename(dst)} "
-                            f"and stack -> {os.path.basename(stk)}   (velocity field from {npk} picked CDP(s))")
+                            f"and stack -> {os.path.basename(stk)}   (velocity field from {npk} picked CDP(s))" + self._filter_note(fp))
 
     def closeEvent(self, ev):
         if self.dirty:
@@ -599,9 +1145,11 @@ def main():
     ap = argparse.ArgumentParser(description="Interactive NMO velocity picker")
     ap.add_argument("segy", nargs="?", help="SEG-Y file with CDP-sorted gathers")
     ap.add_argument("--picks", help="picks JSON to load/save")
+    ap.add_argument("--signed-offsets", action="store_true",
+                    help="start with signed offsets (default folds split-spread gathers to |offset|)")
     a = ap.parse_args()
     app = QtWidgets.QApplication(sys.argv)
-    w = VelocityPicker(a.segy, a.picks)
+    w = VelocityPicker(a.segy, a.picks, abs_offsets=not a.signed_offsets)
     w.show()
     if not a.segy:
         w.open_segy_dialog()
